@@ -33,6 +33,7 @@ pub enum ProviderKind {
     Anthropic,
     Xai,
     OpenAi,
+    Copilot,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,7 +145,7 @@ pub fn resolve_model_alias(model: &str) -> String {
                     "grok-2" => "grok-2",
                     _ => trimmed,
                 },
-                ProviderKind::OpenAi => trimmed,
+                ProviderKind::OpenAi | ProviderKind::Copilot => trimmed,
             })
         })
         .map_or_else(|| trimmed.to_string(), ToOwned::to_owned)
@@ -152,6 +153,19 @@ pub fn resolve_model_alias(model: &str) -> String {
 
 #[must_use]
 pub fn metadata_for_model(model: &str) -> Option<ProviderMetadata> {
+    // Check the raw model string for a provider-namespace prefix *before*
+    // alias resolution so that e.g. "copilot/gpt-4.1" routes to Copilot
+    // rather than to OpenAI (which would be inferred from the "gpt-" prefix
+    // after the prefix is stripped by resolve_model_alias).
+    if model.starts_with("copilot/") {
+        return Some(ProviderMetadata {
+            provider: ProviderKind::Copilot,
+            auth_env: "GITHUB_COPILOT_TOKEN",
+            base_url_env: "GITHUB_COPILOT_BASE_URL",
+            default_base_url: openai_compat::DEFAULT_COPILOT_BASE_URL,
+        });
+    }
+
     let canonical = resolve_model_alias(model);
     if canonical.starts_with("claude") {
         return Some(ProviderMetadata {
@@ -194,6 +208,9 @@ pub fn detect_provider_kind(model: &str) -> ProviderKind {
     }
     if openai_compat::has_api_key("OPENAI_API_KEY") {
         return ProviderKind::OpenAi;
+    }
+    if openai_compat::has_copilot_auth() {
+        return ProviderKind::Copilot;
     }
     if openai_compat::has_api_key("XAI_API_KEY") {
         return ProviderKind::Xai;
@@ -605,5 +622,27 @@ NO_EQUALS_LINE
         assert!(missing.is_none());
 
         let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn copilot_prefixed_model_routes_to_copilot_provider() {
+        let kind = super::metadata_for_model("copilot/gpt-4.1")
+            .map(|m| m.provider)
+            .unwrap_or_else(|| detect_provider_kind("copilot/gpt-4.1"));
+        assert_eq!(
+            kind,
+            ProviderKind::Copilot,
+            "copilot/ prefix must always route to the Copilot provider"
+        );
+    }
+
+    #[test]
+    fn copilot_prefixed_model_with_claude_segment_routes_to_copilot_not_anthropic() {
+        // Copilot serves claude-* models too; the copilot/ prefix wins over
+        // the claude- prefix that would otherwise select Anthropic.
+        let kind = super::metadata_for_model("copilot/claude-3.5-sonnet")
+            .map(|m| m.provider)
+            .unwrap_or_else(|| detect_provider_kind("copilot/claude-3.5-sonnet"));
+        assert_eq!(kind, ProviderKind::Copilot);
     }
 }
